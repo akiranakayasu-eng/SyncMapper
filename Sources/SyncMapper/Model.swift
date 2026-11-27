@@ -44,8 +44,9 @@ struct Surface: Codable, Identifiable, Equatable {
 
     static func quad(_ name: String, center c: P2, size s: Double, mesh: (Int, Int) = (1, 1)) -> Surface {
         let h = s / 2
-        var x = Surface(name: name, corners: [P2(c.x - h, c.y - h * 0.75), P2(c.x + h, c.y - h * 0.75),
-                                               P2(c.x + h, c.y + h * 0.75), P2(c.x - h, c.y + h * 0.75)])
+        // Equal Stage units = 16:9 on the usual 16:9 Stage.
+        var x = Surface(name: name, corners: [P2(c.x - h, c.y - h), P2(c.x + h, c.y - h),
+                                               P2(c.x + h, c.y + h), P2(c.x - h, c.y + h)])
         x.setMesh(cols: mesh.0, rows: mesh.1)
         return x
     }

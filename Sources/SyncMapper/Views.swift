@@ -479,6 +479,8 @@ struct EditorOverlay: View {
             // Press: pick a handle, add a mask point, or pick (and get ready to move) a surface / screen.
             pressed = true
             moving = false
+            // Leave any name / number field: its value is set and the keys come back to the Stage.
+            NSApp.keyWindow?.makeFirstResponder(nil)
             doc.beginGesture()
             let q0 = toStage(v.startLocation)
             if let h = hit(v.startLocation), let at = position(h) {

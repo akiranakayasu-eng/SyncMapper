@@ -49,6 +49,8 @@ final class Doc: ObservableObject {
     private var gesture = false
     private var gestureRecorded = false
 
+    static let lastFileKey = "lastFile"
+
     static var autosaveURL: URL {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("SyncMapper", isDirectory: true)
@@ -57,13 +59,26 @@ final class Doc: ObservableObject {
     }
 
     init() {
+        var hadSafetyCopy = false
         if let d = try? Data(contentsOf: Doc.autosaveURL), let s = try? JSONDecoder().decode(MapShow.self, from: d) {
             show = s
+            hadSafetyCopy = true
         } else {
             show = MapShow.starter()
         }
         selSurface = show.surfaces.first?.id
         selScreen = show.screens.first?.id
+        // The file that was open last time: footage next to it is found again, and the safety copy
+        // counts as unsaved when it differs from the file (for example after a crash).
+        if let p = UserDefaults.standard.string(forKey: Doc.lastFileKey), FileManager.default.fileExists(atPath: p) {
+            let url = URL(fileURLWithPath: p)
+            fileURL = url
+            StageRenderer.shared.media.base = url
+            let onDisk = (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(MapShow.self, from: $0) }
+            dirty = onDisk != show
+        } else {
+            dirty = hadSafetyCopy
+        }
         StageRenderer.shared.show = { [weak self] in
             self?.show ?? MapShow.starter()
         }
@@ -159,16 +174,16 @@ final class Doc: ObservableObject {
     func valid(_ h: Handle) -> Bool {
         switch h {
         case .corner(let k):
-            guard target == .surfaces, let i = surfaceIndex else { return false }
+            guard target == .surfaces, let i = surfaceIndex, show.surfaces[i].visible else { return false }
             return show.surfaces[i].corners.indices.contains(k)
         case .node(let k):
-            guard target == .surfaces, let i = surfaceIndex else { return false }
+            guard target == .surfaces, let i = surfaceIndex, show.surfaces[i].visible else { return false }
             return show.surfaces[i].mesh.indices.contains(k)
         case .screenCorner(let k):
             guard target == .screens, let i = screenIndex else { return false }
             return show.screens[i].corners.indices.contains(k)
         case .maskPoint(let m, let p):
-            guard target == .surfaces, let i = surfaceIndex else { return false }
+            guard target == .surfaces, let i = surfaceIndex, show.surfaces[i].visible else { return false }
             let s = show.surfaces[i]
             return s.masks.indices.contains(m) && s.masks[m].indices.contains(p)
         }
@@ -220,17 +235,21 @@ final class Doc: ObservableObject {
         if selScreen == id { selScreen = show.screens.first?.id }
     }
 
-    /// Delete key: the picked mask point, else the selected surface.
+    /// Delete key: the picked mask point (then the next one stays picked, so Delete again keeps
+    /// removing points). The surface itself only when no point is picked and Mask is off.
     func deleteSelection() -> Bool {
         if case .maskPoint(let m, let p)? = handle, let id = selSurface {
             handle = nil
+            var next: Handle?
             editSurface(id) { s in
                 guard s.masks.indices.contains(m), s.masks[m].indices.contains(p) else { return }
                 s.masks[m].remove(at: p)
-                if s.masks[m].isEmpty { s.masks.remove(at: m) }
+                if s.masks[m].isEmpty { s.masks.remove(at: m) } else { next = .maskPoint(m, max(0, p - 1)) }
             }
+            handle = next
             return true
         }
+        if handle != nil || maskEdit { return true }
         if target == .surfaces, let id = selSurface { deleteSurface(id); return true }
         return false
     }
@@ -323,7 +342,9 @@ final class Doc: ObservableObject {
             handle = nil
             maskEdit = false
             fileURL = url
+            UserDefaults.standard.set(url.path, forKey: Doc.lastFileKey)
             show = s
+            autosave()
             undoStack.removeAll()
             redoStack.removeAll()
             dirty = false
@@ -349,6 +370,7 @@ final class Doc: ObservableObject {
         do {
             try encoded().write(to: url, options: .atomic)
             fileURL = url
+            UserDefaults.standard.set(url.path, forKey: Doc.lastFileKey)
             dirty = false
             autosave()
             return true
