@@ -44,7 +44,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         return true
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        doc.confirmDiscard() ? .terminateNow : .terminateCancel
+        doc.confirmDiscard(quitting: true) ? .terminateNow : .terminateCancel
     }
     func applicationWillTerminate(_ note: Notification) { doc.autosave() }
 

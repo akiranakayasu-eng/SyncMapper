@@ -22,10 +22,15 @@ final class Doc: ObservableObject {
             changed()
         }
     }
-    @Published var selSurface: UUID? { didSet { if selSurface != oldValue { handle = nil } } }
+    @Published var selSurface: UUID? { didSet { if selSurface != oldValue { handle = nil; afterMaskDelete = false } } }
     @Published var selScreen: UUID? { didSet { if selScreen != oldValue { handle = nil } } }
     @Published var target: EditTarget = .surfaces { didSet { if target != oldValue { handle = nil; maskEdit = false } } }
-    @Published var handle: Handle?
+    @Published var handle: Handle? { didSet { if handle != nil { afterMaskDelete = false } } }
+    /// The last Delete removed a mask point: the next Delete must not remove the surface
+    /// (holding Delete down stops when the outline is gone). Cleared by any other pick or click.
+    private var afterMaskDelete = false
+    /// Set when the user chose Don't Save on quit: the safety copy must not keep the thrown-away changes.
+    private var discardOnQuit = false
     /// Clicking in the editor adds points to the selected surface's last mask outline.
     @Published var maskEdit = false
     @Published var playing = true { didSet { StageRenderer.shared.media.playing = playing } }
@@ -113,7 +118,7 @@ final class Doc: ObservableObject {
         redoStack.removeAll()
     }
 
-    func beginGesture() { gesture = true; gestureRecorded = false }
+    func beginGesture() { gesture = true; gestureRecorded = false; afterMaskDelete = false }
     func endGesture() { gesture = false; gestureRecorded = false; lastUndoTime = 0 }
 
     var canUndo: Bool { !undoStack.isEmpty }
@@ -150,7 +155,7 @@ final class Doc: ObservableObject {
 
     /// The safety copy (Application Support/SyncMapper/last.syncmap). Never touches the opened file.
     func autosave() {
-        guard let d = try? encoded() else { return }
+        guard !discardOnQuit, let d = try? encoded() else { return }
         try? d.write(to: Doc.autosaveURL, options: .atomic)
     }
 
@@ -247,9 +252,10 @@ final class Doc: ObservableObject {
                 if s.masks[m].isEmpty { s.masks.remove(at: m) } else { next = .maskPoint(m, max(0, p - 1)) }
             }
             handle = next
+            afterMaskDelete = true
             return true
         }
-        if handle != nil || maskEdit { return true }
+        if handle != nil || maskEdit || afterMaskDelete { return true }
         if target == .surfaces, let id = selSurface { deleteSurface(id); return true }
         return false
     }
@@ -381,7 +387,7 @@ final class Doc: ObservableObject {
     }
 
     /// Asks before throwing away unsaved changes. true = go ahead.
-    func confirmDiscard() -> Bool {
+    func confirmDiscard(quitting: Bool = false) -> Bool {
         guard dirty else { return true }
         let a = NSAlert()
         a.messageText = "Save changes to \(fileURL?.lastPathComponent ?? "Untitled")?"
@@ -391,8 +397,23 @@ final class Doc: ObservableObject {
         a.addButton(withTitle: "Cancel")
         switch a.runModal() {
         case .alertFirstButtonReturn: return save(as: false)
-        case .alertSecondButtonReturn: return true
+        case .alertSecondButtonReturn:
+            if quitting { dropSafetyCopy() }
+            return true
         default: return false
+        }
+    }
+
+    /// Don't Save on quit: the safety copy goes back to the file as saved (or away, for an untitled show),
+    /// so the next launch opens what was saved, not the thrown-away changes. A crash still keeps the copy.
+    private func dropSafetyCopy() {
+        saveTimer?.invalidate()
+        discardOnQuit = true
+        let fm = FileManager.default
+        if let fileURL, let d = try? Data(contentsOf: fileURL) {
+            try? d.write(to: Doc.autosaveURL, options: .atomic)
+        } else {
+            try? fm.removeItem(at: Doc.autosaveURL)
         }
     }
 
