@@ -13,11 +13,11 @@ Site: https://lecture.nakayasu.com/syncmapper/ (in preparation / 準備中)
 - Masks: click points on a surface to cut out a shape (invert to hide). マスク。
 - **Screens** (projectors): each shows a part of the Stage (its four corners), so one big surface can be split over several projectors; edge blend per edge. 大きい面を複数のプロジェクターで分担、エッジブレンド。
 - Outputs full screen on the chosen display, or in a window when no display is chosen.
-- Save / open `.syncmap` (JSON). The last state is kept automatically.
+- Save / open `.syncmap` (JSON). A safety copy keeps your work if the app quits unexpectedly.
 
 Keys: arrows move the picked point 1 px (⇧ 10 px), Space play/pause, Delete removes the selected surface or mask point, Esc closes outputs, ⌘F outputs on/off, ⌘G guides on outputs, ⌘T test grid on all surfaces, ⌘Z / ⇧⌘Z undo / redo.
 
-Saving: ⌘S writes the .syncmap only when you ask. A safety copy is kept in `~/Library/Application Support/SyncMapper/last.syncmap`. Footage files that moved are found again when they sit next to the .syncmap or in a `footage` folder beside it.
+Saving: ⌘S writes the .syncmap only when you ask. A safety copy is kept in `~/Library/Application Support/SyncMapper/last.syncmap` and brings back unsaved work after a crash. Choosing Don't Save when quitting throws the changes away: the next launch opens the saved file, or a new show if it was never saved. Footage files that moved are found again when they sit next to the .syncmap or in a `footage` folder beside it.
 
 ## Roadmap / 作る順番
 
