@@ -14,18 +14,40 @@ enum Handle: Equatable {
 
 /// The open show and what is selected. One place for the data (the show); the views only read it.
 final class Doc: ObservableObject {
-    @Published var show: MapShow { didSet { if show != oldValue { changed() } } }
-    @Published var selSurface: UUID?
-    @Published var selScreen: UUID?
-    @Published var target: EditTarget = .surfaces
+    @Published var show: MapShow {
+        didSet {
+            guard show != oldValue else { return }
+            recordUndo(oldValue)
+            dirty = true
+            changed()
+        }
+    }
+    @Published var selSurface: UUID? { didSet { if selSurface != oldValue { handle = nil } } }
+    @Published var selScreen: UUID? { didSet { if selScreen != oldValue { handle = nil } } }
+    @Published var target: EditTarget = .surfaces { didSet { if target != oldValue { handle = nil; maskEdit = false } } }
     @Published var handle: Handle?
     /// Clicking in the editor adds points to the selected surface's last mask outline.
     @Published var maskEdit = false
     @Published var playing = true { didSet { StageRenderer.shared.media.playing = playing } }
     @Published var outputsOn = false { didSet { Outputs.shared.refresh(self) } }
-    @Published var fileURL: URL?
+    /// Draw every surface's outline on the outputs (for lining up with the projector light).
+    @Published var guides = false { didSet { StageRenderer.shared.guides = guides } }
+    /// Show the test grid on every surface without changing what is assigned.
+    @Published var testGrid = false { didSet { StageRenderer.shared.testGrid = testGrid } }
+    @Published var fileURL: URL? { didSet { StageRenderer.shared.media.base = fileURL } }
+    /// Changed since the last open / save.
+    @Published var dirty = false
 
     private var saveTimer: Timer?
+
+    // Undo: the show is one value, so a step is just the show before the change.
+    private var undoStack: [MapShow] = []
+    private var redoStack: [MapShow] = []
+    private var restoring = false
+    private var lastUndoTime: CFTimeInterval = 0
+    /// While a drag is going on, the whole drag is one Undo step.
+    private var gesture = false
+    private var gestureRecorded = false
 
     static var autosaveURL: URL {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -48,6 +70,7 @@ final class Doc: ObservableObject {
     }
 
     private func changed() {
+        if let h = handle, !valid(h) { handle = nil }
         StageRenderer.shared.media.keep(show)
         Outputs.shared.refresh(self)
         saveTimer?.invalidate()
@@ -56,16 +79,64 @@ final class Doc: ObservableObject {
         }
     }
 
-    private func encoded() -> Data? {
-        let e = JSONEncoder()
-        e.outputFormatting = [.prettyPrinted, .sortedKeys]
-        return try? e.encode(show)
+    // MARK: undo
+
+    private func recordUndo(_ old: MapShow) {
+        guard !restoring else { return }
+        let now = CACurrentMediaTime()
+        if gesture {
+            if gestureRecorded { return }
+            gestureRecorded = true
+        } else if now - lastUndoTime < 0.4, !undoStack.isEmpty {
+            // Quick repeats (arrow keys, typing, a slider) make one step.
+            lastUndoTime = now
+            return
+        }
+        lastUndoTime = now
+        undoStack.append(old)
+        if undoStack.count > 200 { undoStack.removeFirst() }
+        redoStack.removeAll()
     }
 
+    func beginGesture() { gesture = true; gestureRecorded = false }
+    func endGesture() { gesture = false; gestureRecorded = false; lastUndoTime = 0 }
+
+    var canUndo: Bool { !undoStack.isEmpty }
+    var canRedo: Bool { !redoStack.isEmpty }
+
+    func undo() {
+        guard let s = undoStack.popLast() else { return }
+        redoStack.append(show)
+        restore(s)
+    }
+
+    func redo() {
+        guard let s = redoStack.popLast() else { return }
+        undoStack.append(show)
+        restore(s)
+    }
+
+    private func restore(_ s: MapShow) {
+        restoring = true
+        show = s
+        restoring = false
+        lastUndoTime = 0
+        if !show.surfaces.contains(where: { $0.id == selSurface }) { selSurface = show.surfaces.first?.id }
+        if !show.screens.contains(where: { $0.id == selScreen }) { selScreen = show.screens.first?.id }
+    }
+
+    // MARK: saving
+
+    private func encoded() throws -> Data {
+        let e = JSONEncoder()
+        e.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return try e.encode(show)
+    }
+
+    /// The safety copy (Application Support/SyncMapper/last.syncmap). Never touches the opened file.
     func autosave() {
-        guard let d = encoded() else { return }
+        guard let d = try? encoded() else { return }
         try? d.write(to: Doc.autosaveURL, options: .atomic)
-        if let fileURL { try? d.write(to: fileURL, options: .atomic) }
     }
 
     // MARK: selection helpers
@@ -73,23 +144,70 @@ final class Doc: ObservableObject {
     var surfaceIndex: Int? { show.surfaces.firstIndex { $0.id == selSurface } }
     var screenIndex: Int? { show.screens.firstIndex { $0.id == selScreen } }
 
+    /// Changes one surface by id (safe after deletes; does nothing if it is gone).
+    func editSurface(_ id: UUID, _ f: (inout Surface) -> Void) {
+        guard let i = show.surfaces.firstIndex(where: { $0.id == id }) else { return }
+        f(&show.surfaces[i])
+    }
+
+    func editScreen(_ id: UUID, _ f: (inout Screen) -> Void) {
+        guard let i = show.screens.firstIndex(where: { $0.id == id }) else { return }
+        f(&show.screens[i])
+    }
+
+    /// Whether the picked handle still points at something that exists.
+    func valid(_ h: Handle) -> Bool {
+        switch h {
+        case .corner(let k):
+            guard target == .surfaces, let i = surfaceIndex else { return false }
+            return show.surfaces[i].corners.indices.contains(k)
+        case .node(let k):
+            guard target == .surfaces, let i = surfaceIndex else { return false }
+            return show.surfaces[i].mesh.indices.contains(k)
+        case .screenCorner(let k):
+            guard target == .screens, let i = screenIndex else { return false }
+            return show.screens[i].corners.indices.contains(k)
+        case .maskPoint(let m, let p):
+            guard target == .surfaces, let i = surfaceIndex else { return false }
+            let s = show.surfaces[i]
+            return s.masks.indices.contains(m) && s.masks[m].indices.contains(p)
+        }
+    }
+
+    /// A name not used by another surface: "Surface 3".
+    private func freeName(_ base: String, _ used: [String]) -> String {
+        var n = 1
+        while used.contains("\(base) \(n)") { n += 1 }
+        return "\(base) \(n)"
+    }
+
     func addSurface(mesh: Bool) {
-        let n = show.surfaces.count + 1
-        var s = Surface.quad("Surface \(n)", center: P2(0.5, 0.5), size: 0.3, mesh: mesh ? (4, 3) : (1, 1))
+        var s = Surface.quad(freeName("Surface", show.surfaces.map { $0.name }), center: P2(0.5, 0.5), size: 0.3,
+                             mesh: mesh ? (4, 3) : (1, 1))
+        // Make the new surface 16:9 on the Stage (not stretched by the Stage's own shape).
+        let aspect = Double(show.stageW) / Double(max(1, show.stageH))
+        let w = 0.3, h = w * aspect * 9 / 16
+        s.corners = [P2(0.5 - w / 2, 0.5 - h / 2), P2(0.5 + w / 2, 0.5 - h / 2), P2(0.5 + w / 2, 0.5 + h / 2), P2(0.5 - w / 2, 0.5 + h / 2)]
         s.footageID = show.footage.first { $0.kind == .grid }?.id ?? show.footage.first?.id
+        handle = nil
         show.surfaces.insert(s, at: 0)
         selSurface = s.id
         target = .surfaces
     }
 
     func deleteSurface(_ id: UUID) {
+        handle = nil
+        let i = show.surfaces.firstIndex { $0.id == id }
         show.surfaces.removeAll { $0.id == id }
-        if selSurface == id { selSurface = show.surfaces.first?.id }
+        if selSurface == id {
+            // Select the neighbour (as in a list), not always the first.
+            if let i, !show.surfaces.isEmpty { selSurface = show.surfaces[min(i, show.surfaces.count - 1)].id } else { selSurface = nil }
+        }
     }
 
     func addScreen() {
-        let n = show.screens.count + 1
-        let s = Screen(name: "Screen \(n)")
+        let s = Screen(name: freeName("Screen", show.screens.map { $0.name }))
+        handle = nil
         show.screens.append(s)
         selScreen = s.id
         target = .screens
@@ -97,8 +215,29 @@ final class Doc: ObservableObject {
 
     func deleteScreen(_ id: UUID) {
         guard show.screens.count > 1 else { return }
+        handle = nil
         show.screens.removeAll { $0.id == id }
         if selScreen == id { selScreen = show.screens.first?.id }
+    }
+
+    /// Delete key: the picked mask point, else the selected surface.
+    func deleteSelection() -> Bool {
+        if case .maskPoint(let m, let p)? = handle, let id = selSurface {
+            handle = nil
+            editSurface(id) { s in
+                guard s.masks.indices.contains(m), s.masks[m].indices.contains(p) else { return }
+                s.masks[m].remove(at: p)
+                if s.masks[m].isEmpty { s.masks.remove(at: m) }
+            }
+            return true
+        }
+        if target == .surfaces, let id = selSurface { deleteSurface(id); return true }
+        return false
+    }
+
+    func setMesh(_ id: UUID, cols: Int, rows: Int) {
+        handle = nil
+        editSurface(id) { $0.setMesh(cols: cols, rows: rows) }
     }
 
     func addFootageFiles() {
@@ -106,10 +245,31 @@ final class Doc: ObservableObject {
         p.allowsMultipleSelection = true
         p.allowedContentTypes = [.movie, .image]
         guard p.runModal() == .OK else { return }
-        for url in p.urls {
-            let isMovie = (UTType(filenameExtension: url.pathExtension)?.conforms(to: .movie)) ?? false
-            show.footage.append(Footage(name: url.lastPathComponent, kind: isMovie ? .movie : .image, path: url.path))
+        _ = addFootage(urls: p.urls)
+    }
+
+    /// Adds movie / image files; returns the new footage ids (other files are skipped).
+    @discardableResult
+    func addFootage(urls: [URL]) -> [UUID] {
+        var ids: [UUID] = []
+        for url in urls {
+            guard let t = UTType(filenameExtension: url.pathExtension) else { continue }
+            let kind: FootageKind
+            if t.conforms(to: .movie) || t.conforms(to: .audiovisualContent) { kind = .movie } else if t.conforms(to: .image) { kind = .image } else { continue }
+            if let f = show.footage.first(where: { $0.path == url.path }) { ids.append(f.id); continue }
+            let f = Footage(name: url.lastPathComponent, kind: kind, path: url.path)
+            show.footage.append(f)
+            ids.append(f.id)
         }
+        return ids
+    }
+
+    func addSolid() {
+        show.footage.append(Footage(name: freeName("Color", show.footage.map { $0.name }), kind: .solid, color: [1, 1, 1, 1]))
+    }
+
+    func assign(_ footage: UUID, to surface: UUID) {
+        editSurface(surface) { $0.footageID = footage }
     }
 
     func deleteFootage(_ id: UUID) {
@@ -117,11 +277,15 @@ final class Doc: ObservableObject {
         for i in show.surfaces.indices where show.surfaces[i].footageID == id { show.surfaces[i].footageID = nil }
     }
 
+    /// The footage's file is missing (shown with a warning mark).
+    func missing(_ f: Footage) -> Bool { f.isFile && f.resolvedPath(base: fileURL) == nil }
+
     /// Arrow keys: move the picked point 1 Stage pixel (10 with shift).
     func nudge(dx: Double, dy: Double) -> Bool {
-        guard let handle else { return false }
+        guard let h = handle else { return false }
+        guard valid(h) else { handle = nil; return false }
         let d = SIMD2(dx / Double(show.stageW), dy / Double(show.stageH))
-        switch handle {
+        switch h {
         case .corner(let k):
             guard let i = surfaceIndex else { return false }
             show.surfaces[i].corners[k] = P2(show.surfaces[i].corners[k].simd + d)
@@ -131,8 +295,14 @@ final class Doc: ObservableObject {
         case .screenCorner(let k):
             guard let i = screenIndex else { return false }
             show.screens[i].corners[k] = P2(show.screens[i].corners[k].simd + d)
-        case .maskPoint:
-            return false
+        case .maskPoint(let m, let p):
+            // Mask points live in the surface's (u, v): move by the same Stage pixels near that point.
+            guard let i = surfaceIndex else { return false }
+            let s = show.surfaces[i]
+            let q = s.masks[m][p]
+            let st = s.stagePoint(q.x, q.y) + d
+            guard let uv = s.surfacePoint(at: st) else { return false }
+            show.surfaces[i].masks[m][p] = P2(min(1, max(0, uv.x)), min(1, max(0, uv.y)))
         }
         return true
     }
@@ -140,6 +310,7 @@ final class Doc: ObservableObject {
     // MARK: files
 
     func open() {
+        guard confirmDiscard() else { return }
         let p = NSOpenPanel()
         p.allowedContentTypes = [UTType(filenameExtension: "syncmap") ?? .json, .json]
         guard p.runModal() == .OK, let url = p.url else { return }
@@ -149,27 +320,64 @@ final class Doc: ObservableObject {
     func load(_ url: URL) {
         do {
             let s = try JSONDecoder().decode(MapShow.self, from: Data(contentsOf: url))
+            handle = nil
+            maskEdit = false
             fileURL = url
             show = s
+            undoStack.removeAll()
+            redoStack.removeAll()
+            dirty = false
             selSurface = s.surfaces.first?.id
             selScreen = s.screens.first?.id
-            handle = nil
         } catch {
-            let a = NSAlert()
-            a.messageText = "Cannot open \(url.lastPathComponent)"
-            a.informativeText = "\(error.localizedDescription)"
-            a.runModal()
+            alert("Cannot open \(url.lastPathComponent)", "\(error.localizedDescription)")
         }
     }
 
-    func save(as saveAs: Bool) {
-        if fileURL == nil || saveAs {
+    /// ⌘S / ⇧⌘S. Writes only here (the safety copy is separate). Returns false if not saved.
+    @discardableResult
+    func save(as saveAs: Bool) -> Bool {
+        var url = fileURL
+        if url == nil || saveAs {
             let p = NSSavePanel()
             p.allowedContentTypes = [UTType(filenameExtension: "syncmap") ?? .json]
-            p.nameFieldStringValue = "Untitled.syncmap"
-            guard p.runModal() == .OK, let url = p.url else { return }
-            fileURL = url
+            p.nameFieldStringValue = fileURL?.lastPathComponent ?? "Untitled.syncmap"
+            guard p.runModal() == .OK, let u = p.url else { return false }
+            url = u
         }
-        autosave()
+        guard let url else { return false }
+        do {
+            try encoded().write(to: url, options: .atomic)
+            fileURL = url
+            dirty = false
+            autosave()
+            return true
+        } catch {
+            alert("Cannot save \(url.lastPathComponent)", "\(error.localizedDescription)")
+            return false
+        }
+    }
+
+    /// Asks before throwing away unsaved changes. true = go ahead.
+    func confirmDiscard() -> Bool {
+        guard dirty else { return true }
+        let a = NSAlert()
+        a.messageText = "Save changes to \(fileURL?.lastPathComponent ?? "Untitled")?"
+        a.informativeText = "保存していない変更があります。"
+        a.addButton(withTitle: "Save")
+        a.addButton(withTitle: "Don't Save")
+        a.addButton(withTitle: "Cancel")
+        switch a.runModal() {
+        case .alertFirstButtonReturn: return save(as: false)
+        case .alertSecondButtonReturn: return true
+        default: return false
+        }
+    }
+
+    private func alert(_ title: String, _ text: String) {
+        let a = NSAlert()
+        a.messageText = title
+        a.informativeText = text
+        a.runModal()
     }
 }

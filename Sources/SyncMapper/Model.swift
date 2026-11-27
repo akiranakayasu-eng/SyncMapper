@@ -172,3 +172,152 @@ struct Homography {
                                 SIMD3(Float(c), Float(f), 1)))
     }
 }
+
+// MARK: - Reading files written by other versions or by hand
+// Missing items take their default; wrong counts and non-numbers are repaired, so a file never crashes the app.
+
+extension KeyedDecodingContainer {
+    func value<T: Decodable>(_ key: Key, _ fallback: T) -> T {
+        ((try? decodeIfPresent(T.self, forKey: key)) ?? nil) ?? fallback
+    }
+}
+
+extension Double {
+    /// A finite number clamped to the range (non-numbers become `fallback`).
+    func safe(_ r: ClosedRange<Double>, _ fallback: Double = 0) -> Double {
+        isFinite ? Swift.min(r.upperBound, Swift.max(r.lowerBound, self)) : fallback
+    }
+}
+
+extension P2 {
+    func safe(_ r: ClosedRange<Double> = -100...100) -> P2 { P2(x.safe(r), y.safe(r)) }
+}
+
+extension Footage {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.value(.id, UUID())
+        name = c.value(.name, "Footage")
+        kind = c.value(.kind, FootageKind.image)
+        path = try? c.decodeIfPresent(String.self, forKey: .path) ?? nil
+        color = try? c.decodeIfPresent([Double].self, forKey: .color) ?? nil
+        if var col = color {
+            col = col.map { $0.safe(0...1, 1) }
+            while col.count < 4 { col.append(1) }
+            color = Array(col.prefix(4))
+        }
+    }
+}
+
+extension Surface {
+    static let defaultCorners = [P2(0.35, 0.35), P2(0.65, 0.35), P2(0.65, 0.65), P2(0.35, 0.65)]
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(name: c.value(.name, "Surface"), corners: c.value(.corners, Surface.defaultCorners))
+        id = c.value(.id, UUID())
+        visible = c.value(.visible, true)
+        footageID = try? c.decodeIfPresent(UUID.self, forKey: .footageID) ?? nil
+        opacity = c.value(.opacity, 1.0)
+        meshCols = c.value(.meshCols, 1)
+        meshRows = c.value(.meshRows, 1)
+        mesh = c.value(.mesh, [P2]())
+        crop = c.value(.crop, [0, 0, 1, 1])
+        masks = c.value(.masks, [[P2]]())
+        maskInvert = c.value(.maskInvert, false)
+        repair()
+    }
+
+    /// Makes every count and number valid.
+    mutating func repair() {
+        corners = corners.count == 4 ? corners.map { $0.safe() } : Surface.defaultCorners
+        opacity = opacity.safe(0...1, 1)
+        let mc = max(1, min(16, meshCols)), mr = max(1, min(16, meshRows))
+        if mc != meshCols || mr != meshRows || mesh.count != (mc + 1) * (mr + 1) {
+            meshCols = mc; meshRows = mr
+            mesh = Array(repeating: P2(0, 0), count: (mc + 1) * (mr + 1))
+        }
+        mesh = mesh.map { $0.safe(-10...10) }
+        if crop.count != 4 { crop = [0, 0, 1, 1] }
+        crop = crop.map { $0.safe(0...1) }
+        Surface.fixCrop(&crop)
+        masks = masks.map { $0.map { $0.safe(0...1) } }
+    }
+
+    /// Keeps left < right and top < bottom by at least 1%.
+    static func fixCrop(_ c: inout [Double]) {
+        if c[2] < c[0] + 0.01 { c[2] = min(1, c[0] + 0.01); c[0] = c[2] - 0.01 }
+        if c[3] < c[1] + 0.01 { c[3] = min(1, c[1] + 0.01); c[1] = c[3] - 0.01 }
+    }
+
+    /// The surface point (u, v) under the Stage point q, with the mesh bend included (solved by a few steps).
+    func surfacePoint(at q: SIMD2<Double>) -> SIMD2<Double>? {
+        let H = homography
+        guard var uv = H.unmap(q.x, q.y) else { return nil }
+        if hasMesh {
+            for _ in 0..<12 {
+                let o = meshOffset(min(1, max(0, uv.x)), min(1, max(0, uv.y)))
+                guard let n = H.unmap(q.x - o.x, q.y - o.y) else { return nil }
+                if simd_length(n - uv) < 1e-7 { uv = n; break }
+                uv = n
+            }
+        }
+        return uv
+    }
+}
+
+extension Screen {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(name: c.value(.name, "Screen"))
+        id = c.value(.id, UUID())
+        display = try? c.decodeIfPresent(String.self, forKey: .display) ?? nil
+        corners = c.value(.corners, corners)
+        blend = c.value(.blend, blend)
+        gamma = c.value(.gamma, 2.2)
+        repair()
+    }
+
+    mutating func repair() {
+        if corners.count != 4 { corners = [P2(0, 0), P2(1, 0), P2(1, 1), P2(0, 1)] }
+        corners = corners.map { $0.safe() }
+        if blend.count != 4 { blend = [0, 0, 0, 0] }
+        blend = blend.map { $0.safe(0...0.5) }
+        gamma = gamma.safe(0.5...4, 2.2)
+    }
+}
+
+extension MapShow {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        // A file without any of our items is not a show.
+        guard c.contains(.surfaces) || c.contains(.screens) || c.contains(.footage) else {
+            throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Not a SyncMapper show"))
+        }
+        self.init(footage: c.value(.footage, [Footage]()), surfaces: c.value(.surfaces, [Surface]()),
+                  screens: c.value(.screens, [Screen]()))
+        version = c.value(.version, 1)
+        stageW = max(64, min(8192, c.value(.stageW, 1920)))
+        stageH = max(64, min(8192, c.value(.stageH, 1080)))
+        if screens.isEmpty { screens = [Screen(name: "Screen 1")] }
+    }
+}
+
+extension Footage {
+    var isFile: Bool { kind == .movie || kind == .image }
+
+    /// Where the file is now: the saved path, or the same file name next to the show file
+    /// (or in a "footage" folder beside it), so a show moved to another Mac with its files still opens.
+    func resolvedPath(base: URL?) -> String? {
+        guard let path else { return nil }
+        let fm = FileManager.default
+        if fm.fileExists(atPath: path) { return path }
+        guard let dir = base?.deletingLastPathComponent() else { return nil }
+        let name = (path as NSString).lastPathComponent
+        for sub in ["", "footage", "Footage", "素材"] {
+            let p = (sub.isEmpty ? dir : dir.appendingPathComponent(sub)).appendingPathComponent(name).path
+            if fm.fileExists(atPath: p) { return p }
+        }
+        return nil
+    }
+}

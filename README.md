@@ -15,7 +15,9 @@ Site: https://lecture.nakayasu.com/syncmapper/ (in preparation / 準備中)
 - Outputs full screen on the chosen display, or in a window when no display is chosen.
 - Save / open `.syncmap` (JSON). The last state is kept automatically.
 
-Keys: arrows move the picked point 1 px (⇧ 10 px), Space play/pause, Esc closes outputs, ⌘F outputs on/off.
+Keys: arrows move the picked point 1 px (⇧ 10 px), Space play/pause, Delete removes the selected surface or mask point, Esc closes outputs, ⌘F outputs on/off, ⌘G guides on outputs, ⌘T test grid on all surfaces, ⌘Z / ⇧⌘Z undo / redo.
+
+Saving: ⌘S writes the .syncmap only when you ask. A safety copy is kept in `~/Library/Application Support/SyncMapper/last.syncmap`. Footage files that moved are found again when they sit next to the .syncmap or in a `footage` folder beside it.
 
 ## Roadmap / 作る順番
 
