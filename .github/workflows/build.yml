@@ -1,0 +1,30 @@
+# Builds the app on every push and pull request and keeps it as a workflow artifact (no release).
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build universal app
+        run: |
+          UNIVERSAL=1 sh tools/make-app.sh dist
+          APP=$(ls -d dist/SyncMapper*.app)
+          echo "APP=$APP" >> "$GITHUB_ENV"
+          echo "NAME=$(basename "$APP" .app)" >> "$GITHUB_ENV"
+      - name: Check the app
+        run: |
+          lipo -info "$APP/Contents/MacOS/SyncMapper"
+          codesign --verify --verbose "$APP"
+      - name: Zip
+        run: ditto -c -k --keepParent "$APP" "$NAME.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.NAME }}
+          path: ${{ env.NAME }}.zip
+          retention-days: 14
